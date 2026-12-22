@@ -79,3 +79,63 @@ void PollModel(PollContext& ctx, const Model& m) {
 void PollFlydigi(PollContext& ctx) {
     for (const Model& m : kModels) PollModel(ctx, m);
 }
+#include "flydigi.h"
+#include <hidapi.h>
+#include <string>
+#include <algorithm>
+
+// 伪装成 Xbox 360 的 VID/PID
+#define XBOX_VID 0x045E 
+#define XBOX_PID 0x028E 
+// 假设的电量查询 Report ID (需根据实际抓包调整)
+#define FLYDIGI_BATTERY_REPORT_ID 0x03 
+
+void PollFlydigi(std::vector<DeviceStatus>& out) {
+    // 1. 枚举 Xbox 360 伪装设备
+    hid_device_info* devs = hid_enumerate(XBOX_VID, XBOX_PID);
+    hid_device_info* cur = devs;
+
+    while (cur) {
+        hid_device* handle = hid_open_path(cur->path);
+        if (handle) {
+            // 2. 读取产品字符串进行精准过滤
+            wchar_t product_str[255];
+            if (hid_get_product_string(handle, product_str, 255) > 0) {
+                std::wstring w_product(product_str);
+                // 检查是否包含 "Flydigi" 或 "飞智"
+                if (w_product.find(L"Flydigi") != std::wstring::npos || 
+                    w_product.find(L"飞智") != std::wstring::npos) {
+                    
+                    DeviceStatus status;
+                    status.name = "Flydigi Dune Fox";
+                    status.percent = -1;
+                    status.charging = false;
+
+                    // 3. 执行方案 A：发送 Feature Report 查询电量
+                    unsigned char buf[64];
+                    memset(buf, 0, sizeof(buf));
+                    buf[0] = FLYDIGI_BATTERY_REPORT_ID; 
+
+                    if (hid_send_feature_report(handle, buf, sizeof(buf)) > 0) {
+                        memset(buf, 0, sizeof(buf));
+                        buf[0] = FLYDIGI_BATTERY_REPORT_ID;
+                        if (hid_get_feature_report(handle, buf, sizeof(buf)) > 1) {
+                            // 4. 解析电量 (假设在第2字节，最高位表示充电)
+                            uint8_t battery_data = buf[1];
+                            status.charging = (battery_data & 0x80) != 0;
+                            status.percent = std::min(100, (int)(battery_data & 0x7F));
+                        }
+                    }
+
+                    // 5. 如果方案 A 失败，可在此处加入方案 B (XInput API) 作为降级
+                    if (status.percent >= 0) {
+                        out.push_back(status);
+                    }
+                }
+            }
+            hid_close(handle);
+        }
+        cur = cur->next;
+    }
+    hid_free_enumeration(devs);
+}
