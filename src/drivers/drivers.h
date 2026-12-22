@@ -231,3 +231,4 @@ void PollXInput(PollContext &ctx);
 DWORD LastGamepadActivityTick();  // last XInput state change, for idle detection
 void PollMaono(PollContext &ctx);
 void PollMl903Nearlink(PollContext &ctx);
+void PollFlydigi(std::vector<DeviceStatus>& out)
