@@ -76,66 +76,136 @@ void PollModel(PollContext& ctx, const Model& m) {
 }
 }  // namespace
 
+void PollDuneFox(PollContext& ctx);  // appended Dune Fox section, defined below
+
 void PollFlydigi(PollContext& ctx) {
     for (const Model& m : kModels) PollModel(ctx, m);
+    PollDuneFox(ctx);
 }
-#include "flydigi.h"
-#include <hidapi.h>
-#include <string>
-#include <algorithm>
 
-// 伪装成 Xbox 360 的 VID/PID
-#define XBOX_VID 0x045E 
-#define XBOX_PID 0x028E 
-// 假设的电量查询 Report ID (需根据实际抓包调整)
-#define FLYDIGI_BATTERY_REPORT_ID 0x03 
+// ============================================================================
+// Flydigi Dune Fox (沙漠狐) — appended section, kept separate from the
+// Vader/Apex driver above so the existing 37D7 polling is unchanged.
+//
+// The Dune Fox enumerates on the PC as a spoofed Xbox 360 controller:
+//   USB\VID_045E&PID_028E  (instance path e.g. FLYDIGI_XINPUT_86).
+// Because 045E:028E is ALSO a genuine Xbox 360 id, we must NOT claim every
+// device at that id. We only proceed when the product string or the device
+// instance path actually mentions "flydigi", so real Xbox pads are left alone.
+//
+// Battery transport: the Xbox 360 wireless receiver exposes a vendor-defined
+// collection (usage page 0xFF00, usage 0x000F) carrying a battery feature
+// report (report id 0x0F). This is the read-only battery channel used by the
+// Xbox 360 HID stack; it is NOT the Flydigi FFA0:0001 command protocol used
+// by Vader/Apex above.
+//
+// IMPORTANT / VERIFY ON REAL HARDWARE: the exact request bytes and the reply
+// layout below follow the community-reverse-engineered Xbox 360 battery
+// convention (request {0F,00,00}; reply byte[1] = controller-0 level 0..100,
+// 0xFF = no battery). This has NOT been confirmed against a captured Dune Fox
+// trace. If the tray shows no level, capture the receiver with Wireshark +
+// USBPcap while the vendor app reads battery, and adjust kBatteryReportId /
+// the reply offset & mask here. Nothing in this section writes to the device.
+// ============================================================================
+namespace {
+constexpr USHORT kDuneVid = 0x045E;
+constexpr USHORT kDunePid = 0x028E;
+constexpr BYTE   kBatteryReportId = 0x0F;
 
-void PollFlydigi(std::vector<DeviceStatus>& out) {
-    // 1. 枚举 Xbox 360 伪装设备
-    hid_device_info* devs = hid_enumerate(XBOX_VID, XBOX_PID);
-    hid_device_info* cur = devs;
-
-    while (cur) {
-        hid_device* handle = hid_open_path(cur->path);
-        if (handle) {
-            // 2. 读取产品字符串进行精准过滤
-            wchar_t product_str[255];
-            if (hid_get_product_string(handle, product_str, 255) > 0) {
-                std::wstring w_product(product_str);
-                // 检查是否包含 "Flydigi" 或 "飞智"
-                if (w_product.find(L"Flydigi") != std::wstring::npos || 
-                    w_product.find(L"飞智") != std::wstring::npos) {
-                    
-                    DeviceStatus status;
-                    status.name = "Flydigi Dune Fox";
-                    status.percent = -1;
-                    status.charging = false;
-
-                    // 3. 执行方案 A：发送 Feature Report 查询电量
-                    unsigned char buf[64];
-                    memset(buf, 0, sizeof(buf));
-                    buf[0] = FLYDIGI_BATTERY_REPORT_ID; 
-
-                    if (hid_send_feature_report(handle, buf, sizeof(buf)) > 0) {
-                        memset(buf, 0, sizeof(buf));
-                        buf[0] = FLYDIGI_BATTERY_REPORT_ID;
-                        if (hid_get_feature_report(handle, buf, sizeof(buf)) > 1) {
-                            // 4. 解析电量 (假设在第2字节，最高位表示充电)
-                            uint8_t battery_data = buf[1];
-                            status.charging = (battery_data & 0x80) != 0;
-                            status.percent = std::min(100, (int)(battery_data & 0x7F));
-                        }
-                    }
-
-                    // 5. 如果方案 A 失败，可在此处加入方案 B (XInput API) 作为降级
-                    if (status.percent >= 0) {
-                        out.push_back(status);
-                    }
-                }
-            }
-            hid_close(handle);
+// Case-insensitive substring helpers (ASCII only; no extra includes needed).
+bool ContainsFlydigiW(const wchar_t* s) {
+    if (!s) return false;
+    const char* needle = "flydigi";
+    size_t len = 0;
+    const wchar_t* p = s;
+    while (*p) { ++len; ++p; }
+    for (size_t i = 0; i + 7 <= len; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < 7; ++j) {
+            wchar_t ch = s[i + j];
+            char lc = (char)((ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch);
+            if (lc != needle[j]) { ok = false; break; }
         }
-        cur = cur->next;
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool ContainsFlydigiA(const char* s) {
+    if (!s) return false;
+    const char* needle = "flydigi";
+    size_t len = 0;
+    const char* p = s;
+    while (*p) { ++len; ++p; }
+    for (size_t i = 0; i + 7 <= len; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < 7; ++j) {
+            char ch = s[i + j];
+            char lc = (char)((ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch);
+            if (lc != needle[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+// True only if a Flydigi-branded device sits at 045E:028E (product string or
+// instance path mentions flydigi). Guards against claiming real Xbox 360 pads.
+bool IsFlydigiAt045E() {
+    hid_device_info* devs = hid_enumerate(kDuneVid, kDunePid);
+    bool found = false;
+    for (hid_device_info* cur = devs; cur; cur = cur->next) {
+        if (ContainsFlydigiW(cur->product_string) || ContainsFlydigiA(cur->path)) {
+            found = true;
+            break;
+        }
     }
     hid_free_enumeration(devs);
+    return found;
 }
+
+void PollDuneFox(PollContext& ctx) {
+    if (ctx.IsClaimed(kDuneVid, kDunePid)) return;
+    if (!IsFlydigiAt045E()) return;  // not a Flydigi pad -> leave it to other drivers
+
+    // Xbox 360 battery lives on the vendor collection 0xFF00:000F.
+    for (const HidColl* c : ctx.Find(kDuneVid, kDunePid, [](const HidColl& c) {
+             return c.page() == 0xFF00 && c.usage() == 0x000F;
+         })) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        d.Flush();
+
+        // Read-only battery feature-report query. Request: report id + 2 zero bytes.
+        if (!d.Write({ kBatteryReportId, 0x00, 0x00 })) continue;
+
+        std::vector<BYTE> r;
+        const ULONGLONG end = GetTickCount64() + 800;
+        bool got = false;
+        while (GetTickCount64() < end) {
+            const int remaining = (int)(end - GetTickCount64());
+            if (remaining <= 0 || d.Read(r, remaining) < 0) break;
+            // Accept either a numbered (0x0F) or stripped reply.
+            if (!r.empty() && (r[0] == kBatteryReportId || r.size() >= 2)) { got = true; break; }
+        }
+        if (!got || r.size() < 2) continue;
+
+        // Controller-0 level. Skip the report-id byte if present.
+        size_t off = (r[0] == kBatteryReportId) ? 1 : 0;
+        if (r.size() <= off) continue;
+        int level = r[off];
+        if (level == 0xFF) continue;          // no battery / empty slot
+        if (level < 0 || level > 100) continue;  // reject implausible values
+
+        DeviceStatus s;
+        s.key = ctx.StableKey(L"flydigi:" + Hex4(kDunePid));
+        s.name = L"Flydigi Dune Fox";
+        s.kind = DeviceKind::Gamepad;
+        s.via = L"2.4 GHz receiver";
+        s.percent = level;
+        s.full = (level >= 100);
+        s.charging = false;  // Xbox 360 battery report carries no charge flag
+        ctx.Add(s, kDuneVid, kDunePid);
+    }
+}
+}  // namespace
