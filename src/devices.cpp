@@ -192,6 +192,7 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollXInput(ctx);
     PollUnsupported(ctx);  // menu only: "No battery info"
     TagBluetoothControllers(ctx);  // for "Disconnect idle Bluetooth controllers"
+    PollFlydigi(all);
     return DedupeByKey(std::move(ctx.out));
 }
 
